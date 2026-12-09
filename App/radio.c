@@ -953,7 +953,7 @@ void RADIO_SetupRegisters(bool switchToForeground)
     }
 
     // RX expander
-    BK4819_SetCompander((gRxVfo->Modulation == MODULATION_FM && gRxVfo->Compander >= 2) ? gRxVfo->Compander : 0);
+    BK4819_SetCompander(RADIO_IsRxCompanderOn(gRxVfo) ? gRxVfo->Compander : 0);
 
     BK4819_EnableDTMF();
     InterruptMask |= BK4819_REG_3F_DTMF_5TONE_FOUND;
@@ -1015,7 +1015,9 @@ void RADIO_SetupRegisters(bool switchToForeground)
     }
 #endif
 
-void RADIO_SetTxParameters(void)
+/* fm false (CW Keyer): no settling waits and PA_ENABLE left off, the caller
+ * re-locks the PLL and keys the PA itself. */
+static void RADIO_SetTxParametersEx(bool fm)
 {
     BK4819_FilterBandwidth_t Bandwidth = gCurrentVfo->CHANNEL_BANDWIDTH;
 
@@ -1051,17 +1053,17 @@ void RADIO_SetTxParameters(void)
 
     BK4819_PrepareTransmit();
 
-    SYSTEM_DelayMs(10);
+    SYSTEM_DelayMs(fm * 10);
 
     BK4819_PickRXFilterPathBasedOnFrequency(gCurrentVfo->pTX->Frequency);
 
-    BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, true);
+    BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, fm);
 
-    SYSTEM_DelayMs(5);
+    SYSTEM_DelayMs(fm * 5);
 
     BK4819_SetupPowerAmplifier(gCurrentVfo->TXP_CalculatedSetting, gCurrentVfo->pTX->Frequency);
 
-    SYSTEM_DelayMs(10);
+    SYSTEM_DelayMs(fm * 10);
 
     switch (gCurrentVfo->pTX->CodeType)
     {
@@ -1079,6 +1081,22 @@ void RADIO_SetTxParameters(void)
             BK4819_SetCDCSSCodeWord(DCS_GetGolayCodeWord(gCurrentVfo->pTX->CodeType, gCurrentVfo->pTX->Code));
             break;
     }
+}
+
+void RADIO_SetTxParameters(void)
+{
+    RADIO_SetTxParametersEx(true);
+}
+
+void RADIO_PrepareTx(void)
+{
+    RADIO_SetTxParametersEx(false);
+}
+
+// RX expander active on this VFO (Compnd RX or TX+RX, FM only)
+bool RADIO_IsRxCompanderOn(const VFO_Info_t *pInfo)
+{
+    return pInfo->Modulation == MODULATION_FM && pInfo->Compander >= 2;
 }
 
 void RADIO_SetModulation(ModulationMode_t modulation)
@@ -1176,6 +1194,15 @@ void RADIO_SetModulation(ModulationMode_t modulation)
         }
     }
     
+    #ifdef ENABLE_FEAT_F4HWN_AUDIO
+        // REG_28<8>: RX AF noise gate enable (level and HPF1 kept from init).
+        // Forced on with the RX expander, as measured on the BK4819: SetRxG
+        // only applies when the compander is off in RX.
+        const bool rxGate = gSetting_set_rxg || RADIO_IsRxCompanderOn(gRxVfo);
+        const uint16_t reg28 = BK4819_ReadRegister(BK4819_REG_28);
+        BK4819_WriteRegister(BK4819_REG_28, rxGate ? (reg28 | (1u << 8)) : (reg28 & ~(1u << 8)));
+    #endif
+
     BK4819_SetRegValue(afDacGainRegSpec, 0xF);
     BK4819_WriteRegister(BK4819_REG_3D, modulation == MODULATION_USB ? 0 : 0x2AAB);
     BK4819_SetRegValue(afcDisableRegSpec, modulation != MODULATION_FM);
